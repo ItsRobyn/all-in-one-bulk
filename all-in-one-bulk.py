@@ -79,6 +79,20 @@ VALID_DATACENTERS = {
     "DFW": "Dallas, TX, USA",
 }
 
+# Type of site to create on Pressable: "production" or "staging" (any capitals).
+# Leave blank ("") to be asked which type to use for EACH site as it is created.
+# Staging sites don't count against the account's live site limit.
+SITE_TYPE = ""
+
+# Site types the script accepts, mapped to the value sent in the API's
+# "staging" field (the API takes true/false, not the type name):
+#   production -> staging: false  (a normal live site)
+#   staging    -> staging: true   (a staging site)
+VALID_SITE_TYPES = {
+    "production": False,
+    "staging": True,
+}
+
 # Datacenters that are in Europe. Used by the TLD check below to warn when a
 # site looks European but is going to a non-European datacenter (or the other
 # way round). If Pressable adds another European datacenter, add it here.
@@ -183,6 +197,7 @@ class Settings:
     """The per-run settings from the configuration above, cleaned up and
     gathered into one object so they can be passed around together."""
     datacenter: str
+    site_type: str       # "production", "staging", or "" to ask per site
     target_email: str
     migration_email: str
     custom_site_name: str
@@ -271,9 +286,11 @@ def next_available_name(token: str, base: str) -> str:
         if validate_name(token, trial): return trial
     raise RuntimeError(f"Could not find an available name starting from '{base}'")
 
-def create_site(token: str, name: str, datacenter_code: str) -> dict:
+def create_site(token: str, name: str, datacenter_code: str, staging: bool) -> dict:
+    """Create the site via the API. `staging` is sent as the API's boolean
+    "staging" field: False creates a production (live) site, True a staging site."""
     url = f"{V1}/sites"
-    body = {"name": name, "datacenter_code": datacenter_code}
+    body = {"name": name, "datacenter_code": datacenter_code, "staging": staging}
     resp = requests.post(url, headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"}, json=body, timeout=120)
     if not resp.ok:
         # Show the API's own explanation (e.g. plan limit reached) before raising
@@ -757,6 +774,29 @@ def prompt_for_datacenter(origin_url: str) -> str:
         return choice
 
 
+def prompt_for_site_type(origin_url: str) -> str:
+    """Interactively ask whether to create a production or staging site.
+
+    Used when SITE_TYPE is left blank. Accepts the list number or the type
+    name (any capitals) and keeps asking until a valid answer is given.
+    Returns the type name, e.g. "production"."""
+    types = list(VALID_SITE_TYPES.keys())
+    print(f"\nWhat type of site should be created for {origin_url}?")
+    for number, site_type in enumerate(types, start=1):
+        print(f"  {number}. {site_type}")
+
+    while True:
+        answer = input(" Enter a number or site type: ").strip().lower()
+
+        # Accept the list number (e.g. "1")...
+        if answer.isdigit() and 1 <= int(answer) <= len(types):
+            return types[int(answer) - 1]
+        # ...or the type name itself (e.g. "staging")
+        if answer in VALID_SITE_TYPES:
+            return answer
+        print(f" ⚠️ '{answer}' is not a valid choice. Please enter 1-{len(types)} or one of: {', '.join(types)}")
+
+
 def confirm_datacenter(datacenter: str, origin_lines: list) -> bool:
     """Show a large, hard-to-miss banner naming the datacenter every site will
     be created in, and make the user confirm it before anything happens.
@@ -836,6 +876,7 @@ def prompt_for_sftp_details():
 # Summary fields in the order they're printed: (dictionary key, label)
 SUMMARY_FIELDS = [
     ("status", "Status"),
+    ("site_type", "Site Type"),
     ("staging", "Staging URL"),
     ("ips", "IPs"),
     ("sftp_user", "SFTP Username"),
@@ -905,8 +946,11 @@ async def process_single_site(token, origin_url, wp_login_url, page, settings, r
         desired_name = next_available_name(token, base_name)
         # No datacenter configured, so ask which one to use for this site
         datacenter = settings.datacenter or prompt_for_datacenter(origin_url)
-        print(f"Creating site '{desired_name}' in Datacenter '{datacenter}'...")
-        create_site(token, desired_name, datacenter)
+        # No site type configured, so ask which type to create for this site
+        site_type = settings.site_type or prompt_for_site_type(origin_url)
+        record["site_type"] = site_type
+        print(f"Creating {site_type} site '{desired_name}' in Datacenter '{datacenter}'...")
+        create_site(token, desired_name, datacenter, VALID_SITE_TYPES[site_type])
 
         print("Site creation initiated! Moving to info gathering...")
     else:
@@ -1105,6 +1149,8 @@ async def main():
     settings = Settings(
         # Blank means "ask for each site" (handled in process_single_site)
         datacenter=DATACENTER.strip().upper(),
+        # Blank means "ask for each site" (handled in process_single_site)
+        site_type=SITE_TYPE.strip().lower(),
         target_email=TARGET_EMAIL.strip(),
         migration_email=MIGRATION_EMAIL.strip(),
         custom_site_name=CUSTOM_SITE_NAME.strip(),
@@ -1131,6 +1177,17 @@ async def main():
         return
     if not settings.datacenter and DO_PHASE_1_CREATE_SITE:
         print("ℹ️ DATACENTER is blank — you will be asked which datacenter to use for each site.")
+
+    # Catch a mistyped SITE_TYPE now, before anything is created
+    if settings.site_type and settings.site_type not in VALID_SITE_TYPES:
+        print(f"❌ SITE_TYPE '{settings.site_type}' is not valid. Use one of: {', '.join(VALID_SITE_TYPES)} "
+              "(or leave it blank to be asked per site). Exiting.")
+        return
+    if DO_PHASE_1_CREATE_SITE:
+        if settings.site_type:
+            print(f"ℹ️ Every site will be created as a {settings.site_type} site.")
+        else:
+            print("ℹ️ SITE_TYPE is blank — you will be asked whether each site is production or staging.")
 
     # Make the user explicitly confirm the datacenter before any site is created.
     # Skipped when DATACENTER is blank (asked per site instead) or Phase 1 is off
