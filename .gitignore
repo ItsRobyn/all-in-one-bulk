@@ -1,0 +1,12 @@
+# macOS
+.DS_Store
+
+# Local data: customer site lists, results, backups and logs (never commit)
+*.csv
+*.zip
+*.orig
+Logs/
+sites.txt
+
+# Local copy of the script with real settings filled in
+all-in-one-bulk.local.py
